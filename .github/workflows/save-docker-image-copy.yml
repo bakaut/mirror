@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       target_image:
-        description: Optional target image in GHCR, for example ghcr.io/bakaut/nginx:latest
+        description: Optional target image in GHCR
         required: false
         type: string
 
@@ -21,7 +21,13 @@ jobs:
       packages: write
 
     steps:
-      - name: Prepare target image
+      - name: Install Skopeo
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          skopeo --version
+
+      - name: Prepare images
         id: prep
         env:
           SOURCE_IMAGE: ${{ inputs.image }}
@@ -30,37 +36,66 @@ jobs:
         run: |
           set -euo pipefail
 
-          owner="$(printf '%s' "$REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          safe_name="$(printf '%s' "$SOURCE_IMAGE" | sed 's|.*/||' | sed 's/[^a-zA-Z0-9._-]/-/g')"
-          [ -n "$safe_name" ] || safe_name="docker-image"
+          owner="${REPOSITORY_OWNER,,}"
+          source="${SOURCE_IMAGE#docker://}"
 
-          if [ -n "$TARGET_IMAGE" ]; then
-            final_target="$TARGET_IMAGE"
+          # Normalize Docker Hub references
+          if [[ "$source" != */* ]]; then
+            source="docker.io/library/$source"
           else
-            final_target="ghcr.io/${owner}/${safe_name}:mirror"
+            first="${source%%/*}"
+            if [[ "$first" != *.* && "$first" != *:* && "$first" != localhost ]]; then
+              source="docker.io/$source"
+            fi
           fi
 
-          echo "target_image=$final_target" >> "$GITHUB_OUTPUT"
+          # Preserve original target naming
+          safe_name="$(printf '%s' "$SOURCE_IMAGE" \
+            | sed 's|.*/||' \
+            | sed 's/[^a-zA-Z0-9._-]/-/g' \
+            | tr '[:upper:]' '[:lower:]')"
+
+          safe_name="${safe_name:-docker-image}"
+
+          if [[ -n "$TARGET_IMAGE" ]]; then
+            target="${TARGET_IMAGE#docker://}"
+          else
+            target="ghcr.io/${owner}/${safe_name}:mirror"
+          fi
+
+          echo "source_image=$source" >> "$GITHUB_OUTPUT"
+          echo "target_image=$target" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | skopeo login \
+            --username "$GHCR_USER" \
+            --password-stdin \
+            ghcr.io
 
-      - name: Pull source image
-        run: docker pull "${{ inputs.image }}"
+      - name: Mirror image
+        env:
+          SOURCE_IMAGE: ${{ steps.prep.outputs.source_image }}
+          TARGET_IMAGE: ${{ steps.prep.outputs.target_image }}
+        run: |
+          skopeo copy \
+            --all \
+            --retry-times 3 \
+            "docker://$SOURCE_IMAGE" \
+            "docker://$TARGET_IMAGE"
 
-      - name: Tag mirrored image
-        run: docker tag "${{ inputs.image }}" "${{ steps.prep.outputs.target_image }}"
-
-      - name: Push mirrored image
-        run: docker push "${{ steps.prep.outputs.target_image }}"
+      - name: Verify mirrored image
+        env:
+          TARGET_IMAGE: ${{ steps.prep.outputs.target_image }}
+        run: |
+          skopeo inspect --raw "docker://$TARGET_IMAGE" | jq .
 
       - name: Write summary
         env:
-          SOURCE_IMAGE: ${{ inputs.image }}
+          SOURCE_IMAGE: ${{ steps.prep.outputs.source_image }}
           TARGET_IMAGE: ${{ steps.prep.outputs.target_image }}
         run: |
           {
